@@ -4,4 +4,4 @@ compatibility_date = "2026-04-01"
 
 [[kv_namespaces]]
 binding = "ARCADE_KV"
-id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+id = "8a1d2d07240c455583ce6104e20bd5a5"
