@@ -1,99 +1,150 @@
-/**
- * NEON DUO ARCADE — SECURE ONE-TIME CODE & TRIAL BACKEND
- * Host free on Cloudflare Workers + KV Namespace ("ARCADE_KV")
- * 
- * Environment Variables (Set in Cloudflare Dashboard -> Settings -> Variables):
- * - ADMIN_SECRET: "your-private-admin-password" (keep secret!)
- */
+const ALLOWED_ORIGIN = "https://glowing-arithmetic-992df6.netlify.app";
+
+function corsHeaders(request) {
+  const origin = request.headers.get("Origin");
+  const allowOrigin = origin === ALLOWED_ORIGIN ? ALLOWED_ORIGIN : "null";
+  return {
+    "Access-Control-Allow-Origin": allowOrigin,
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Vary": "Origin"
+  };
+}
+
+function jsonResponse(request, data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json",
+      ...corsHeaders(request)
+    }
+  });
+}
+
+function generateCode() {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let part = "";
+  for (let i = 0; i < 8; i++) {
+    part += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return `ND-${part}`;
+}
 
 export default {
   async fetch(request, env) {
-    const url = new URL(request.url);
-    const corsHeaders = {
-      "Access-Control-Allow-Origin": "*", // Change "*" to your Netlify domain once live!
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization",
-    };
-
     if (request.method === "OPTIONS") {
-      return new Response(null, { headers: corsHeaders });
+      return new Response(null, {
+        status: 204,
+        headers: corsHeaders(request)
+      });
     }
 
-    const clientIP = request.headers.get("CF-Connecting-IP") || "unknown";
+    const url = new URL(request.url);
 
-    // 1. CHECK / INCREMENT FREE TRIAL BY IP + DEVICE FINGERPRINT
-    if (url.pathname === "/api/play" && request.method === "POST") {
-      const { deviceId } = await request.json();
-      const key = `trial:${clientIP}:${deviceId || "anon"}`;
-      const record = JSON.parse((await env.ARCADE_KV.get(key)) || '{"plays":0,"unlocked":false}');
+    if (request.method === "GET" && url.pathname === "/") {
+      return jsonResponse(request, { status: "Neon Duo Secure API Running" });
+    }
 
-      if (record.unlocked) {
-        return json({ allowed: true, unlocked: true, remaining: 999 }, corsHeaders);
+    if (request.method === "POST" && url.pathname === "/api/play") {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return jsonResponse(request, { error: "Invalid JSON" }, 400);
       }
 
-      if (record.plays >= 5) {
-        return json({ allowed: false, unlocked: false, remaining: 0 }, corsHeaders);
+      const deviceId = String(body?.deviceId || "").trim();
+      if (!deviceId) {
+        return jsonResponse(request, { error: "Missing deviceId" }, 400);
       }
 
-      record.plays += 1;
+      const unlocked = await env.ARCADE_KV.get(`unlocked:${deviceId}`);
+      if (unlocked === "true") {
+        return jsonResponse(request, { allowed: true, unlocked: true, remaining: 999 });
+      }
+
+      const countRaw = await env.ARCADE_KV.get(`plays:${deviceId}`);
+      const plays = parseInt(countRaw || "0", 10);
+
+      if (plays >= 5) {
+        return jsonResponse(request, { allowed: false, unlocked: false, remaining: 0 });
+      }
+
+      const nextPlays = plays + 1;
+      await env.ARCADE_KV.put(`plays:${deviceId}`, String(nextPlays));
+
+      return jsonResponse(request, {
+        allowed: true,
+        unlocked: false,
+        remaining: Math.max(0, 5 - nextPlays)
+      });
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/redeem") {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return jsonResponse(request, { success: false, message: "Invalid JSON" }, 400);
+      }
+
+      const code = String(body?.code || "").trim().toUpperCase();
+      const deviceId = String(body?.deviceId || "").trim();
+
+      if (!code || !deviceId) {
+        return jsonResponse(request, { success: false, message: "Code and device required." }, 400);
+      }
+
+      const key = `code:${code}`;
+      const recordRaw = await env.ARCADE_KV.get(key);
+      if (!recordRaw) {
+        return jsonResponse(request, { success: false, message: "Invalid code." }, 404);
+      }
+
+      const record = JSON.parse(recordRaw);
+      if (record.used) {
+        return jsonResponse(request, { success: false, message: "Code already used." }, 409);
+      }
+
+      record.used = true;
+      record.usedBy = deviceId;
+      record.usedAt = new Date().toISOString();
+
       await env.ARCADE_KV.put(key, JSON.stringify(record));
-      return json({ allowed: true, unlocked: false, remaining: 5 - record.plays }, corsHeaders);
+      await env.ARCADE_KV.put(`unlocked:${deviceId}`, "true");
+
+      return jsonResponse(request, { success: true, unlocked: true });
     }
 
-    // 2. REDEEM A ONE-TIME USE CODE (BURNS IMMEDIATELY UPON USE)
-    if (url.pathname === "/api/redeem" && request.method === "POST") {
-      const { code, deviceId } = await request.json();
-      const cleanCode = (code || "").trim().toUpperCase();
-
-      if (!cleanCode) {
-        return json({ success: false, message: "Enter a valid code." }, corsHeaders, 400);
+    if (request.method === "POST" && url.pathname === "/api/admin/generate") {
+      const auth = request.headers.get("Authorization") || "";
+      const expected = `Bearer ${env.ADMIN_SECRET || ""}`;
+      if (!env.ADMIN_SECRET || auth !== expected) {
+        return jsonResponse(request, { error: "Unauthorized" }, 401);
       }
 
-      const codeKey = `code:${cleanCode}`;
-      const codeStatus = await env.ARCADE_KV.get(codeKey);
-
-      if (!codeStatus || codeStatus !== "VALID") {
-        return json({ success: false, message: "Invalid or already used code!" }, corsHeaders, 403);
+      let body = {};
+      try {
+        body = await request.json();
+      } catch {
+        body = {};
       }
 
-      // Burn the code forever so nobody else can reuse it
-      await env.ARCADE_KV.put(codeKey, `USED_BY_${clientIP}_${Date.now()}`);
+      const count = Math.min(Math.max(parseInt(body?.count || "10", 10), 1), 100);
+      const codes = [];
 
-      // Mark this IP/Device as permanently unlocked
-      const trialKey = `trial:${clientIP}:${deviceId || "anon"}`;
-      await env.ARCADE_KV.put(trialKey, JSON.stringify({ plays: 5, unlocked: true }));
+      for (let i = 0; i < count; i++) {
+        const code = generateCode();
+        codes.push(code);
+        await env.ARCADE_KV.put(
+          `code:${code}`,
+          JSON.stringify({ used: false, createdAt: new Date().toISOString() })
+        );
+      }
 
-      return json({ success: true, message: "Unlocked permanently!" }, corsHeaders);
+      return jsonResponse(request, { codes });
     }
 
-    // 3. ADMIN ENDPOINT: GENERATE NEW ONE-TIME CODES FOR YOUR BUYERS
-    // Call: POST /api/admin/generate with Header "Authorization: Bearer YOUR_ADMIN_SECRET"
-    if (url.pathname === "/api/admin/generate" && request.method === "POST") {
-      const auth = request.headers.get("Authorization");
-      if (auth !== `Bearer ${env.ADMIN_SECRET}`) {
-        return json({ error: "Unauthorized" }, corsHeaders, 401);
-      }
-
-      const { count = 10 } = await request.json().catch(() => ({}));
-      const generated = [];
-
-      for (let i = 0; i < Math.min(count, 50); i++) {
-        const randomPart = crypto.randomUUID().split("-")[0].toUpperCase();
-        const newCode = `ND-${randomPart}`;
-        await env.ARCADE_KV.put(`code:${newCode}`, "VALID");
-        generated.push(newCode);
-      }
-
-      return json({ codes: generated }, corsHeaders);
-    }
-
-    return json({ status: "Neon Duo Secure API Running" }, corsHeaders);
-  },
+    return jsonResponse(request, { error: "Not found" }, 404);
+  }
 };
-
-function json(data, headers, status = 200) {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: { "Content-Type": "application/json", ...headers },
-  });
-}
